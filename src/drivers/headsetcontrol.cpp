@@ -1,11 +1,14 @@
 // Optional bridge to HeadsetControl (github.com/Sapd/HeadsetControl), which supports many more
-// headsets than the built-in drivers. If headsetcontrol.exe sits next to BatteryHub.exe or is
-// on PATH, it is run with `-o json` and any headset not already handled here is added.
+// headsets than the built-in drivers. Windows requires the pinned helper beside BatteryHub.exe.
 // The battery poll only reads (-b). Settings (headsetcontrol.h) are only sent on the user's menu click.
 #include "drivers.h"
 #include "headsetcontrol.h"
 #include "../headset_settings.h"
 
+#ifdef _WIN32
+#include <array>
+#include <bcrypt.h>
+#endif
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -112,6 +115,45 @@ std::wstring Widen(const std::string& s) {
     return w;
 }
 
+#ifdef _WIN32
+std::wstring FindExe() {
+    std::vector<wchar_t> self(32768);
+    DWORD length = GetModuleFileNameW(nullptr, self.data(), (DWORD)self.size());
+    if (!length || length >= self.size()) return L"";
+    std::wstring path(self.data(), length);
+    size_t separator = path.find_last_of(L"\\/");
+    if (separator == std::wstring::npos) return L"";
+    return path.substr(0, separator + 1) + L"headsetcontrol.exe";
+}
+
+// HeadsetControl 4.3.0, matching installer/build-installer.ps1. The caller keeps the
+// file open without write/delete sharing through process creation to prevent replacement.
+bool VerifyHelper(HANDLE file) {
+    constexpr std::array<BYTE, 32> expected = {
+        0xe3, 0x71, 0xda, 0x04, 0x37, 0x10, 0xdd, 0xb8,
+        0xfc, 0x70, 0xaf, 0x77, 0xf2, 0xcc, 0xad, 0x1c,
+        0xd0, 0x3f, 0x8c, 0x6f, 0x49, 0xba, 0x42, 0x3e,
+        0x08, 0x76, 0x4a, 0xd7, 0xa9, 0x4a, 0x3c, 0x40
+    };
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+    bool ok = BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) >= 0;
+    BYTE buffer[16384];
+    DWORD count = 0;
+    while (ok) {
+        if (!ReadFile(file, buffer, sizeof(buffer), &count, nullptr)) { ok = false; break; }
+        if (!count) break;
+        ok = BCryptHashData(hash, buffer, count, 0) >= 0;
+    }
+    std::array<BYTE, 32> digest{};
+    if (ok) ok = BCryptFinishHash(hash, digest.data(), (ULONG)digest.size(), 0) >= 0 && digest == expected;
+    if (hash) BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    return ok;
+}
+
+#else
 std::wstring FindExe() {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -123,6 +165,8 @@ std::wstring FindExe() {
     if (SearchPathW(nullptr, L"headsetcontrol.exe", nullptr, MAX_PATH, found, nullptr)) return found;
     return L"";
 }
+
+#endif
 
 // Runs the command line (no window) and returns its stdout (empty on failure or after `timeoutMs`).
 // `exitCode` gets the process's exit code, or -1 when it could not start or timed out.
@@ -138,23 +182,40 @@ std::string Run(std::wstring cmd, int timeoutMs, int* exitCode = nullptr) {
     si.hStdError = wr;
     si.hStdInput = nullptr;
     PROCESS_INFORMATION pi{};
+#ifdef _WIN32
+    const std::wstring exe = FindExe();
+    const std::wstring directory = exe.substr(0, exe.find_last_of(L"\\/") + 1);
+    HANDLE file = CreateFileW(exe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BOOL ok = FALSE;
+    if (file != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (GetFileInformationByHandle(file, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            VerifyHelper(file)) {
+            ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                nullptr, directory.c_str(), &si, &pi);
+        }
+        CloseHandle(file);
+    }
+#else
     BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+#endif
     CloseHandle(wr);
     std::string out;
     if (ok) {
         ULONGLONG end = GetTickCount64() + timeoutMs;
         char buf[4096];
         for (;;) {
+            if ((LONGLONG)end - (LONGLONG)GetTickCount64() <= 0) { TerminateProcess(pi.hProcess, 1); out.clear(); ok = FALSE; break; }
             DWORD avail = 0;
             if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr)) break;  // pipe closed: process done
             if (avail) {
                 DWORD n = 0;
                 if (!ReadFile(rd, buf, sizeof(buf), &n, nullptr) || !n) break;
                 out.append(buf, n);
-                if (out.size() > (1 << 20)) break;
+                if (out.size() > (1 << 20)) { TerminateProcess(pi.hProcess, 1); out.clear(); ok = FALSE; break; }
                 continue;
             }
-            if ((LONGLONG)end - (LONGLONG)GetTickCount64() <= 0) { TerminateProcess(pi.hProcess, 1); out.clear(); ok = FALSE; break; }
             Sleep(20);
         }
 #ifdef _WIN32  // only settings (Windows) need the exit code; the battery poll reads the output

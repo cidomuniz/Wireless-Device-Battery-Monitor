@@ -34,7 +34,7 @@ build/app_res.o: res/app.rc res/app.manifest res/app.ico res/app_light.ico res/f
 clean:
 	rm -rf build BatteryHub.exe
 
-test: test-registered test-update-core test-update-win test-update-signature
+test: test-helper-security test-registered test-update-core test-update-win test-update-signature
 	@mkdir -p build
 	$(CXX) -std=c++17 -O2 -Wall tests/device_aliases_test.cpp -o build/device_aliases_test.exe
 	./build/device_aliases_test.exe
@@ -366,3 +366,9 @@ test-update-win: build/version.h build/app_res.o
 FORCE:
 
 .PHONY: clean test test-registered test-update-core test-update-win test-update-signature FORCE
+
+.PHONY: test-helper-security
+test-helper-security:
+	@mkdir -p build/helper-test
+	$(CXX) $(CXXFLAGS) tests/headsetcontrol_security_test.cpp -lbcrypt -o build/helper-test/check.exe
+	./build/helper-test/check.exe

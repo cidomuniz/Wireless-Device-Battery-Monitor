@@ -546,8 +546,8 @@ Windows builds also need PowerShell for generating the shared executable/resourc
 The official repository's version tags build with `CHANNEL=stable`; local builds default to
 `dev`. Forks and pull requests do not enable official updates automatically.
 
-`BatteryHub.exe` on its own also works. Without `headsetcontrol.exe` next to it (or on `PATH`) you
-just lose the extra headsets.
+`BatteryHub.exe` on its own also works. Windows only runs the pinned HeadsetControl 4.3.0 binary beside the app.
+The app verifies its SHA-256 before polling or applying settings and skips missing or modified copies.
 
 ## Linux
 
